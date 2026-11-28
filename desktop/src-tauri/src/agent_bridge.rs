@@ -1405,13 +1405,17 @@ mod pipe_tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-    use windows::core::PWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
         SE_KERNEL_OBJECT,
     };
-    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
 
     use super::pipe_security::{current_user_only_sddl, current_user_sid, PipeSecurity};
     use super::{answer_one_request, ok_json, pipe_name, random_token, serve_pipe};
@@ -1434,12 +1438,34 @@ mod pipe_tests {
             .expect("create the pipe")
     }
 
+    /// `descriptor` written back out as SDDL, `part` of it only.
+    ///
+    /// # Safety
+    /// `descriptor` must be a valid security descriptor; it is freed here.
+    unsafe fn to_sddl_and_free(
+        descriptor: PSECURITY_DESCRIPTOR,
+        part: OBJECT_SECURITY_INFORMATION,
+    ) -> String {
+        let mut text = PWSTR::null();
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            part,
+            &mut text,
+            None,
+        )
+        .expect("format a security descriptor");
+        let sddl = text.to_string().expect("SDDL is UTF-16");
+        LocalFree(HLOCAL(text.0.cast()));
+        LocalFree(HLOCAL(descriptor.0));
+        sddl
+    }
+
     /// The DACL Windows actually stored on the pipe, as SDDL.
     fn dacl_of(pipe: &NamedPipeServer) -> String {
         let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-        let mut text = PWSTR::null();
-        // SAFETY: the handle is open for the whole call; both buffers Windows
-        // allocates are freed below with LocalFree, as its docs require.
+        // SAFETY: the handle is open for the whole call, and the descriptor
+        // Windows allocates is freed by to_sddl_and_free.
         unsafe {
             let status = GetSecurityInfo(
                 HANDLE(pipe.as_raw_handle()),
@@ -1452,26 +1478,34 @@ mod pipe_tests {
                 Some(&mut descriptor),
             );
             assert_eq!(status.0, 0, "read the pipe's security");
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                None,
-            )
-            .expect("format the pipe's security");
-            let sddl = text.to_string().expect("SDDL is UTF-16");
-            LocalFree(HLOCAL(text.0.cast()));
-            LocalFree(HLOCAL(descriptor.0));
-            sddl
+            to_sddl_and_free(descriptor, DACL_SECURITY_INFORMATION)
         }
     }
 
-    /// Exactly one access entry, for this user, and nothing inherited.
+    /// How SDDL writes `sid`. Well-known accounts get a two-letter alias: the
+    /// built-in Administrator, which GitHub's Windows runners use, is `LA`.
+    fn sddl_account(sid: &str) -> String {
+        let owner: Vec<u16> = format!("O:{sid}").encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // SAFETY: `owner` is NUL-terminated and outlives the call, and the
+        // descriptor it allocates is freed by to_sddl_and_free.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(owner.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .expect("parse an owner SDDL");
+            let sddl = to_sddl_and_free(descriptor, OWNER_SECURITY_INFORMATION);
+            sddl.strip_prefix("O:").expect("an owner SDDL").to_string()
+        }
+    }
+
+    /// Protected, and one entry: full file access (Windows stores the GA we
+    /// ask for as FA) for this user. Nothing for Everyone or anonymous.
     fn assert_current_user_only(dacl: &str, sid: &str) {
-        assert!(dacl.starts_with("D:P"), "the DACL must be protected: {dacl}");
-        assert_eq!(dacl.matches('(').count(), 1, "one access entry only: {dacl}");
-        assert!(dacl.contains(&format!(";;;{sid})")), "the entry is for {sid}: {dacl}");
+        assert_eq!(dacl, format!("D:P(A;;FA;;;{})", sddl_account(sid)));
     }
 
     /// One request line in, one response line back, as the CLI does it.
@@ -1495,7 +1529,10 @@ mod pipe_tests {
 
     #[test]
     fn the_sddl_grants_one_user_and_inherits_nothing() {
-        assert_eq!(current_user_only_sddl("S-1-5-21-1-2-3-1001"), "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)");
+        assert_eq!(
+            current_user_only_sddl("S-1-5-21-1-2-3-1001"),
+            "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)"
+        );
     }
 
     #[test]
