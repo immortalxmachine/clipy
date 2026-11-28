@@ -188,3 +188,9 @@ jobs:
       - name: Cargo check
         working-directory: desktop/src-tauri
         run: cargo check --locked
+
+      # The agent bridge's named-pipe tests (who may open the pipe, the token
+      # check over a real pipe) can only run on Windows.
+      - name: Agent bridge pipe tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --lib agent_bridge::pipe_tests

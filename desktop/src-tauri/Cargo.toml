@@ -207,6 +207,10 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     # Clipboard history pastes into the previous window with SendInput.
     "Win32_UI_Input_KeyboardAndMouse",
+    # The agent bridge's named pipe admits only the current user: the token's
+    # user SID and a security descriptor built from SDDL.
+    "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
 # Expired local recordings go to the Recycle Bin, as macOS sends them to the
