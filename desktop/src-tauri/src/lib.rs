@@ -317,6 +317,7 @@ pub fn run() {
             local::settings::local_model_status,
             local::settings::download_local_model,
             local::settings::cancel_local_model_download,
+            local::settings::remove_local_model,
             commands::stop_recording,
             commands::pause_recording,
             commands::resume_recording,

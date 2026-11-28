@@ -10,6 +10,7 @@ import {
   getLocalSettings,
   localModelStatus,
   onLocalModelProgress,
+  removeLocalModel,
   saveLocalSettings,
   type KeyUpdate,
   type LocalModelId,
@@ -286,18 +287,25 @@ function ModelDownload({
   status,
   progress,
   onDownload,
+  onRemove,
 }: {
   status: LocalModelStatusDto | undefined;
   progress: LocalModelProgressDto | null;
   onDownload: () => void;
+  onRemove: () => void;
 }) {
   if (!status) return null;
   if (status.installed) {
     return (
-      <p className="flex items-center gap-1.5 text-[13px] text-ink-secondary">
-        <Icon name="check" size={14} className="shrink-0 text-status-ok" />
-        {`Downloaded. Transcribes on this ${deviceName}.`}
-      </p>
+      <div className="flex items-center gap-2">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-ink-secondary">
+          <Icon name="check" size={14} className="shrink-0 text-status-ok" />
+          {`Downloaded. Transcribes on this ${deviceName}.`}
+        </span>
+        <button type="button" className={SMALL_BUTTON} onClick={onRemove}>
+          {`Remove (${formatMegabytes(status.sizeBytes)})`}
+        </button>
+      </div>
     );
   }
   const running = status.downloading || progress?.stage === "downloading" || progress?.stage === "verifying";
@@ -411,6 +419,13 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
       });
   };
 
+  const remove = (id: LocalModelId) => {
+    setMessage(null);
+    removeLocalModel(id)
+      .catch((err) => setMessage({ tone: "error", text: String(err) }))
+      .finally(refreshModels);
+  };
+
   if (!isWindows) {
     return (
       <SettingRow
@@ -440,6 +455,7 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
             status={models.find((m) => m.id === localModel)}
             progress={progress?.model === localModel ? progress : null}
             onDownload={() => download(localModel)}
+            onRemove={() => remove(localModel)}
           />
         )}
         {keyed && (

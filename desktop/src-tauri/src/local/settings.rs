@@ -1,7 +1,8 @@
 //! Local edition settings commands, the Rust half of
 //! `src/edition-local/settings-api.ts`: `get_local_settings`,
 //! `save_local_settings`, `local_model_status`, `download_local_model` (plus
-//! `cancel_local_model_download`) and the `local-model-progress` event.
+//! `cancel_local_model_download`), `remove_local_model` and the
+//! `local-model-progress` event.
 //!
 //! Built only without the `cloud` feature. The validation and the shapes are
 //! in `clipy_local_edition::settings`, tested there; this file is the I/O:
@@ -108,6 +109,16 @@ pub fn cancel_local_model_download(model: LocalModelId) {
     downloads::cancel(model);
 }
 
+/// Deletes a downloaded model (command 6 of the contract), so it reads as
+/// not installed and can be downloaded again. Refused while it downloads or
+/// transcribes.
+#[tauri::command]
+pub async fn remove_local_model(model: LocalModelId) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || downloads::remove(model))
+        .await
+        .map_err(|_| "Could not remove the model.".to_string())?
+}
+
 /// Model downloads on Windows, through `clipy_local_stt::download_model`.
 #[cfg(target_os = "windows")]
 mod downloads {
@@ -147,6 +158,13 @@ mod downloads {
         if let Some(job) = JOBS.lock().get(&model) {
             job.cancel.cancel();
         }
+    }
+
+    pub(super) fn remove(model: LocalModelId) -> Result<(), String> {
+        clipy_local_stt::remove_model(model.to_stt(), None).map_err(|error| {
+            tracing::warn!(model = model.id(), "model removal failed: {error}");
+            error.to_string()
+        })
     }
 
     /// Start the download, or join the one already running for `model`.
@@ -257,6 +275,10 @@ mod downloads {
     }
 
     pub(super) fn cancel(_model: LocalModelId) {}
+
+    pub(super) fn remove(_model: LocalModelId) -> Result<(), String> {
+        Err("This Mac transcribes on the device with Apple Speech, so there is no model to remove.".into())
+    }
 
     pub(super) async fn download(_app: AppHandle, _model: LocalModelId) -> Result<(), String> {
         Err("This Mac transcribes on the device with Apple Speech, so there is no model to download.".into())

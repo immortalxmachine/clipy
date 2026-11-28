@@ -16,6 +16,14 @@ pub enum SttError {
     #[error("Cancelled")]
     Cancelled,
 
+    /// The model is downloading or a transcription is using it, so it was
+    /// not removed.
+    #[error("The \"{label}\" model is {activity}, so it was not removed. Try again once it has finished.")]
+    ModelBusy {
+        label: &'static str,
+        activity: &'static str,
+    },
+
     #[error("Checksum mismatch for {0}: the download is corrupt or was changed. Nothing was installed; try again.")]
     Checksum(String),
 
