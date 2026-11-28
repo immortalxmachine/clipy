@@ -12,6 +12,7 @@
 //!
 //! Security model (layered):
 //! - the socket + discovery file are 0600 — only the same user can connect;
+//!   on Windows the named pipe's DACL admits only the current user;
 //! - a per-launch random bearer token must accompany every request (second
 //!   factor against fd-passing/inherited-handle surprises);
 //! - the FIRST agent-triggered start shows a blocking in-app consent dialog
@@ -53,6 +54,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+#[cfg(windows)]
+use pipe_security::PipeSecurity;
 
 use crate::auth::AuthState;
 use crate::recording::RecordingController;
@@ -375,7 +378,7 @@ async fn run(app: AppHandle) -> Result<()> {
     #[cfg(unix)]
     let (address, listener) = bind_socket(&data_dir)?;
     #[cfg(windows)]
-    let (address, listener) = bind_pipe()?;
+    let (address, listener, security) = bind_pipe()?;
 
     let token = random_token();
     // The discovery file lives at a FIXED, bundle-id-independent path, the
@@ -407,7 +410,10 @@ async fn run(app: AppHandle) -> Result<()> {
     #[cfg(unix)]
     return serve_socket(app, token, listener).await;
     #[cfg(windows)]
-    return serve_pipe(app, token, address, listener).await;
+    return serve_pipe(address, listener, security, move |client| {
+        spawn_connection(&app, &token, client)
+    })
+    .await;
 }
 
 /// The socket lives in the app data dir and is 0600, so only this user can
@@ -444,18 +450,22 @@ async fn serve_socket(app: AppHandle, token: String, listener: UnixListener) -> 
 
 /// A random name per launch, so another program cannot guess it and create the
 /// pipe first; `first_pipe_instance` fails if one did anyway. Remote clients
-/// are refused. The default pipe security lets only this user, SYSTEM and
-/// administrators write, and every request still needs the token from the
+/// are refused. The pipe's DACL admits only the current user (see
+/// [`pipe_security`]), and every request still needs the token from the
 /// discovery file, which sits in this user's own `%APPDATA%`.
 #[cfg(windows)]
-fn bind_pipe() -> Result<(String, NamedPipeServer)> {
+fn bind_pipe() -> Result<(String, NamedPipeServer, PipeSecurity)> {
+    let security = PipeSecurity::current_user_only()?;
     let name = pipe_name(EDITION, &random_token()[..16]);
-    let server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&name)
+    let server = security
+        .create(
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true),
+            &name,
+        )
         .context("create agent bridge pipe")?;
-    Ok((name, server))
+    Ok((name, server, security))
 }
 
 #[cfg(any(windows, test))]
@@ -464,24 +474,146 @@ fn pipe_name(edition: &str, suffix: &str) -> String {
 }
 
 /// A named pipe serves one client per instance: hand the connected instance
-/// to its own task and open the next one before waiting again.
+/// to `on_client` and open the next one, with the same security, before
+/// waiting again.
 #[cfg(windows)]
-async fn serve_pipe(
-    app: AppHandle,
-    token: String,
+async fn serve_pipe<F>(
     name: String,
     mut server: NamedPipeServer,
-) -> Result<()> {
+    security: PipeSecurity,
+    mut on_client: F,
+) -> Result<()>
+where
+    F: FnMut(NamedPipeServer),
+{
     loop {
         let connected = server.connect().await;
-        let next = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&name)
+        let next = security
+            .create(ServerOptions::new().reject_remote_clients(true), &name)
             .context("create the next agent bridge pipe instance")?;
         let client = std::mem::replace(&mut server, next);
         match connected {
-            Ok(()) => spawn_connection(&app, &token, client),
+            Ok(()) => on_client(client),
             Err(err) => tracing::warn!("agent bridge pipe connect error: {err}"),
+        }
+    }
+}
+
+/// Who may open the agent bridge pipe. Without explicit security attributes a
+/// named pipe gets the default DACL, which also gives Everyone and the
+/// anonymous account read access, and any user can list the names under
+/// `\\.\pipe\`, so the random name alone does not keep other users out.
+#[cfg(windows)]
+mod pipe_security {
+    use anyhow::{Context, Result};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// A protected DACL (`P`: nothing inherited) with one entry, full access
+    /// for `sid`. No entry for Everyone, anonymous, administrators or SYSTEM.
+    pub(super) fn current_user_only_sddl(sid: &str) -> String {
+        format!("D:P(A;;GA;;;{sid})")
+    }
+
+    /// The SID of the user this process runs as, e.g. `S-1-5-21-…-1001`.
+    pub(super) fn current_user_sid() -> Result<String> {
+        let mut token = HANDLE(std::ptr::null_mut());
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+        // closing; `token` is a valid out-pointer and is closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .context("open the process token")?;
+        // SAFETY: `token` was opened with TOKEN_QUERY above.
+        let sid = unsafe { token_user_sid(token) };
+        // SAFETY: `token` is a handle this function owns, closed exactly once.
+        let _ = unsafe { CloseHandle(token) };
+        sid
+    }
+
+    /// # Safety
+    /// `token` must be an open access token with TOKEN_QUERY access.
+    unsafe fn token_user_sid(token: HANDLE) -> Result<String> {
+        // The first call fails with ERROR_INSUFFICIENT_BUFFER and reports the size.
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // u64s, not bytes: TOKEN_USER starts with a pointer and needs its alignment.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len)
+            .context("read the token user")?;
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).context("format the user SID")?;
+        let sid = text.to_string();
+        LocalFree(HLOCAL(text.0.cast()));
+        sid.context("the user SID is not valid UTF-16")
+    }
+
+    /// A security descriptor that admits only the current user, applied to
+    /// every instance of the pipe.
+    pub(super) struct PipeSecurity(PSECURITY_DESCRIPTOR);
+
+    // SAFETY: the descriptor is written once when it is built, only read
+    // afterwards (CreateNamedPipeW copies it into the pipe), and freed once in
+    // Drop, so moving the owner to another thread is sound.
+    unsafe impl Send for PipeSecurity {}
+
+    impl PipeSecurity {
+        pub(super) fn current_user_only() -> Result<Self> {
+            let sddl: Vec<u16> = current_user_only_sddl(&current_user_sid()?)
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+            // SAFETY: `sddl` is NUL-terminated and outlives the call; the
+            // descriptor it allocates is owned by Self and freed in Drop.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            }
+            .context("build the agent bridge pipe security")?;
+            Ok(Self(descriptor))
+        }
+
+        /// Create a pipe instance with `options` that only this user can open.
+        pub(super) fn create(
+            &self,
+            options: &ServerOptions,
+            name: &str,
+        ) -> std::io::Result<NamedPipeServer> {
+            let mut attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0 .0,
+                bInheritHandle: false.into(),
+            };
+            // SAFETY: `attributes` and the descriptor it points to are valid
+            // for the whole call, and CreateNamedPipeW keeps neither pointer.
+            unsafe {
+                options.create_with_security_attributes_raw(
+                    name,
+                    std::ptr::addr_of_mut!(attributes).cast(),
+                )
+            }
+        }
+    }
+
+    impl Drop for PipeSecurity {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // (LocalAlloc) and freed only here.
+            unsafe { LocalFree(HLOCAL(self.0 .0)) };
         }
     }
 }
@@ -505,6 +637,35 @@ async fn handle_connection<S>(app: AppHandle, token: String, stream: S) -> Resul
 where
     S: AsyncRead + AsyncWrite,
 {
+    answer_one_request(stream, &token, move |req| async move {
+        if req.cmd == "status" {
+            // Read-only: must stay answerable while a stop/upload holds
+            // the command lock, or health polling would hang.
+            cmd_status(&app)
+        } else if req.cmd == "sources" {
+            // Also read-only — an agent enumerating windows must not block
+            // behind an in-flight stop/upload.
+            cmd_sources().await
+        } else {
+            // Serialize all MUTATING commands: no start/stop/mark races.
+            let _guard = COMMAND_LOCK.lock().await;
+            dispatch(&app, req).await
+        }
+    })
+    .await
+}
+
+/// The wire protocol, whatever the transport: read one JSON request line (at
+/// most 64 KiB), hand it to `run` only if it carries this launch's token,
+/// write one response line, close. Kept apart from the commands so the
+/// transport can be tested without a running app.
+#[cfg(any(unix, windows))]
+async fn answer_one_request<S, F, Fut>(stream: S, token: &str, run: F) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite,
+    F: FnOnce(BridgeRequest) -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half).take(64 * 1024); // request size cap
     let mut line = String::new();
@@ -512,24 +673,9 @@ where
 
     let response = match serde_json::from_str::<BridgeRequest>(line.trim()) {
         Err(_) => err_json("bad_request", "request must be one JSON line"),
-        Ok(req) => {
-            // Constant-shape token check; per-launch random token.
-            if req.token != token {
-                err_json("unauthorized", "bad or missing bridge token")
-            } else if req.cmd == "status" {
-                // Read-only: must stay answerable while a stop/upload holds
-                // the command lock, or health polling would hang.
-                cmd_status(&app)
-            } else if req.cmd == "sources" {
-                // Also read-only — an agent enumerating windows must not block
-                // behind an in-flight stop/upload.
-                cmd_sources().await
-            } else {
-                // Serialize all MUTATING commands: no start/stop/mark races.
-                let _guard = COMMAND_LOCK.lock().await;
-                dispatch(&app, req).await
-            }
-        }
+        // Constant-shape token check; per-launch random token.
+        Ok(req) if req.token != token => err_json("unauthorized", "bad or missing bridge token"),
+        Ok(req) => run(req).await,
     };
 
     write_half.write_all(response.as_bytes()).await.ok();
@@ -1244,5 +1390,166 @@ mod tests {
         for stage in ["recording", "transcribing", "selecting", "extracting"] {
             assert!(!local_take_settled(stage), "{stage}");
         }
+    }
+}
+
+/// The Windows transport end to end: a real named pipe with the bridge's
+/// security, the accept loop and the wire protocol, with a stand-in for the
+/// commands so no app is needed.
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    use super::pipe_security::{current_user_only_sddl, current_user_sid, PipeSecurity};
+    use super::{answer_one_request, ok_json, pipe_name, random_token, serve_pipe};
+
+    /// Another client holds the only free instance; try again shortly.
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    fn test_pipe_name() -> String {
+        pipe_name("test", &random_token()[..16])
+    }
+
+    fn first_instance(security: &PipeSecurity, name: &str) -> NamedPipeServer {
+        security
+            .create(
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true),
+                name,
+            )
+            .expect("create the pipe")
+    }
+
+    /// The DACL Windows actually stored on the pipe, as SDDL.
+    fn dacl_of(pipe: &NamedPipeServer) -> String {
+        let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let mut text = PWSTR::null();
+        // SAFETY: the handle is open for the whole call; both buffers Windows
+        // allocates are freed below with LocalFree, as its docs require.
+        unsafe {
+            let status = GetSecurityInfo(
+                HANDLE(pipe.as_raw_handle()),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            );
+            assert_eq!(status.0, 0, "read the pipe's security");
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .expect("format the pipe's security");
+            let sddl = text.to_string().expect("SDDL is UTF-16");
+            LocalFree(HLOCAL(text.0.cast()));
+            LocalFree(HLOCAL(descriptor.0));
+            sddl
+        }
+    }
+
+    /// Exactly one access entry, for this user, and nothing inherited.
+    fn assert_current_user_only(dacl: &str, sid: &str) {
+        assert!(dacl.starts_with("D:P"), "the DACL must be protected: {dacl}");
+        assert_eq!(dacl.matches('(').count(), 1, "one access entry only: {dacl}");
+        assert!(dacl.contains(&format!(";;;{sid})")), "the entry is for {sid}: {dacl}");
+    }
+
+    /// One request line in, one response line back, as the CLI does it.
+    async fn ask(name: &str, request: &str) -> String {
+        let client = loop {
+            match ClientOptions::new().open(name) {
+                Ok(client) => break client,
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(err) => panic!("open {name}: {err}"),
+            }
+        };
+        let (read_half, mut write_half) = tokio::io::split(client);
+        write_half.write_all(request.as_bytes()).await.unwrap();
+        write_half.write_all(b"\n").await.unwrap();
+        let mut reply = String::new();
+        BufReader::new(read_half).read_line(&mut reply).await.unwrap();
+        reply
+    }
+
+    #[test]
+    fn the_sddl_grants_one_user_and_inherits_nothing() {
+        assert_eq!(current_user_only_sddl("S-1-5-21-1-2-3-1001"), "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)");
+    }
+
+    #[test]
+    fn the_current_user_sid_is_a_user_sid() {
+        let sid = current_user_sid().expect("read the current user SID");
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    #[tokio::test]
+    async fn every_pipe_instance_admits_only_the_current_user() {
+        let sid = current_user_sid().unwrap();
+        let security = PipeSecurity::current_user_only().unwrap();
+        let name = test_pipe_name();
+        let first = first_instance(&security, &name);
+        let next = security
+            .create(ServerOptions::new().reject_remote_clients(true), &name)
+            .expect("create a second instance");
+        assert_current_user_only(&dacl_of(&first), &sid);
+        assert_current_user_only(&dacl_of(&next), &sid);
+    }
+
+    #[tokio::test]
+    async fn requests_over_the_pipe_need_the_launch_token() {
+        let security = PipeSecurity::current_user_only().unwrap();
+        let name = test_pipe_name();
+        let server = first_instance(&security, &name);
+        let commands_run = Arc::new(AtomicUsize::new(0));
+        let counter = commands_run.clone();
+        let serving = tokio::spawn(serve_pipe(name.clone(), server, security, move |client| {
+            let counter = counter.clone();
+            tokio::spawn(answer_one_request(client, "launch-token", move |req| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ok_json(serde_json::json!({ "cmd": req.cmd }))
+            }));
+        }));
+
+        // Each request is its own connection, so these also check that the
+        // accept loop opens a new instance after every client.
+        let wrong: serde_json::Value =
+            serde_json::from_str(&ask(&name, r#"{"token":"guess","cmd":"stop"}"#).await).unwrap();
+        assert_eq!(wrong["error"]["code"], "unauthorized");
+
+        let missing: serde_json::Value =
+            serde_json::from_str(&ask(&name, r#"{"cmd":"stop"}"#).await).unwrap();
+        assert_eq!(missing["error"]["code"], "bad_request");
+        assert_eq!(commands_run.load(Ordering::SeqCst), 0, "no command ran without the token");
+
+        let right: serde_json::Value =
+            serde_json::from_str(&ask(&name, r#"{"token":"launch-token","cmd":"status"}"#).await)
+                .unwrap();
+        assert_eq!(right["ok"], true);
+        assert_eq!(right["data"]["cmd"], "status");
+        assert_eq!(commands_run.load(Ordering::SeqCst), 1);
+
+        serving.abort();
     }
 }
