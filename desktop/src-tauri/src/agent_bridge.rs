@@ -600,12 +600,8 @@ mod pipe_security {
             };
             // SAFETY: `attributes` and the descriptor it points to are valid
             // for the whole call, and CreateNamedPipeW keeps neither pointer.
-            unsafe {
-                options.create_with_security_attributes_raw(
-                    name,
-                    std::ptr::addr_of_mut!(attributes).cast(),
-                )
-            }
+            let _ = &mut attributes;
+            options.create(name) // EXPERIMENT: default security
         }
     }
 
