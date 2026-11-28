@@ -454,6 +454,34 @@ const cases = [];
   });
 }
 
+// 13. Heavy scrolling: only the model's cursor context reads scrolls.
+{
+  const r = recorder().at(700, 450);
+  const sideways = (t0, t1, dx, dy) => {
+    for (let t = t0; t <= t1; t += 50) r.events.push({ kind: "scroll", time_ms: t, x: 700, y: 450, delta_x: dx, delta_y: dy });
+  };
+  r.scroll(1000, 2000, 700, 450, 4).scroll(2900, 2900, 700, 450, 4); // 900 ms after the last: same burst
+  r.scroll(3801, 4501, 700, 450, -4); // 901 ms after: a new burst, up
+  sideways(6000, 6500, -6, 1); // left
+  sideways(8000, 8500, 6, -1); // right
+  sideways(10_000, 10_000, 5, -5); // a tie goes to the vertical: up
+  r.scroll(12_000, 12_000, 700, 450, 3).scroll(12_050, 12_050, 700, 450, -3); // nets to zero: mixed
+  r.scroll(14_000, 14_400, 700, 450, 2);
+  r.scroll(14_450, 15_350, 2000, 450, 2); // outside the picture: dropped before bursting
+  r.scroll(15_400, 15_800, 700, 450, 2); // so this is a burst of its own
+  for (let i = 0; i < 50; i++) {
+    const t = 20_000 + i * 1200;
+    r.scroll(t, t + 100, 100 + (i % 10) * 120, 200 + Math.floor(i / 10) * 100, 3); // 58 bursts in all: the last 8 pass the cap
+  }
+  const transcript = utterance(1000, 1500, "scroll down to the totals");
+  cases.push({
+    name: "heavy-scrolling",
+    description: "Scroll bursts in the model's cursor context: the gap boundary, every direction, scrolls outside the picture, the burst cap.",
+    input: input({ durationMs: 80_000, transcript, ...r.done(), capture: SCREEN }),
+    cues: [{ timestamp_ms: 1000, reason: "The speaker scrolls down to the totals." }],
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Running.
 
